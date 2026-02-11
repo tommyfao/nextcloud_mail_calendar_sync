@@ -60,6 +60,13 @@ class SyncService {
             return $stats;
         }
 
+        // Check that Horde IMAP libraries are available
+        if (!$this->mailService->isImapAvailable()) {
+            $stats['errors']++;
+            $stats['messages'][] = 'Horde IMAP libraries not found. Is the Nextcloud Mail app installed and enabled?';
+            return $stats;
+        }
+
         $this->logger->info('Starting mail-calendar sync', [
             'userId' => $userId,
             'mailAccountId' => $mailAccountId,
@@ -80,30 +87,72 @@ class SyncService {
             return $stats;
         }
 
-        foreach ($messages as $message) {
+        if (empty($messages)) {
+            return $stats;
+        }
+
+        // Fetch ICS data from ALL messages using a single IMAP connection
+        try {
+            $allIcsResults = $this->mailService->fetchIcsFromMessages($mailAccountId, $userId, $messages);
+        } catch (\Throwable $e) {
+            $stats['errors']++;
+            $stats['messages'][] = 'Failed to connect to IMAP: ' . $e->getMessage();
+            $this->logger->error('IMAP connection failed', [
+                'userId' => $userId,
+                'exception' => $e,
+            ]);
+            return $stats;
+        }
+
+        // Track event UIDs across ALL messages in this batch to avoid
+        // processing the same event UID multiple times (e.g., duplicate
+        // REPLY emails for the same invitation)
+        $batchSeenUids = [];
+
+        // Process each message's ICS results
+        foreach ($messages as $idx => $message) {
             $stats['processed']++;
             $messageId = $message['messageId'];
+            // Track UIDs within this message to avoid duplicate ICS parts
+            // (emails often include the same ICS both inline and as attachment)
+            $seenUids = [];
 
             try {
-                // Fetch ICS data from the actual email via IMAP (READ-ONLY)
-                $icsResults = $this->mailService->fetchIcsFromMessage(
-                    $mailAccountId,
-                    $userId,
-                    $message['mailboxId'],
-                    $message['uid'],
-                );
+                $icsResults = $allIcsResults[$idx] ?? [];
 
                 if (empty($icsResults)) {
                     $stats['messages'][] = "No ICS data found in message: {$message['subject']}";
-
-                    // Still mark as processed so we don't retry
-                    if ($messageId !== '') {
-                        $this->processedMapper->markProcessed($userId, $mailAccountId, $messageId);
-                    }
+                    $this->markProcessedSafe($userId, $mailAccountId, $messageId);
                     continue;
                 }
 
                 foreach ($icsResults as $icsResult) {
+                    // Deduplicate: emails often contain the same ICS both
+                    // inline and as an attachment. Skip if we already
+                    // processed this UID from this message.
+                    $icsUid = $this->extractUidFromIcs($icsResult['ics']);
+                    if ($icsUid !== '' && isset($seenUids[$icsUid])) {
+                        continue;
+                    }
+                    if ($icsUid !== '') {
+                        $seenUids[$icsUid] = true;
+                    }
+
+                    // Batch-level deduplication: skip if we already processed
+                    // this event UID from a different message in this batch.
+                    // This prevents duplicate processing when multiple emails
+                    // contain the same calendar invitation (common with Gmail).
+                    if ($icsUid !== '' && isset($batchSeenUids[$icsUid])) {
+                        $this->logger->debug('Skipping duplicate event UID from different message in batch', [
+                            'uid' => $icsUid,
+                            'messageId' => $messageId,
+                        ]);
+                        continue;
+                    }
+                    if ($icsUid !== '') {
+                        $batchSeenUids[$icsUid] = true;
+                    }
+
                     $this->processIcs(
                         $userId,
                         $icsResult['ics'],
@@ -115,10 +164,7 @@ class SyncService {
                     );
                 }
 
-                // Mark message as processed
-                if ($messageId !== '') {
-                    $this->processedMapper->markProcessed($userId, $mailAccountId, $messageId);
-                }
+                $this->markProcessedSafe($userId, $mailAccountId, $messageId);
 
             } catch (\Throwable $e) {
                 $stats['errors']++;
@@ -137,6 +183,27 @@ class SyncService {
         ]);
 
         return $stats;
+    }
+
+    /**
+     * Mark a message as processed, handling unique constraint violations
+     * gracefully (e.g. if processed by a concurrent run).
+     */
+    private function markProcessedSafe(string $userId, int $mailAccountId, string $messageId): void {
+        if ($messageId === '') {
+            return;
+        }
+
+        try {
+            $this->processedMapper->markProcessed($userId, $mailAccountId, $messageId);
+        } catch (\Throwable $e) {
+            // Likely a unique constraint violation from concurrent processing — safe to ignore
+            $this->logger->debug('Could not mark message as processed (possibly already processed)', [
+                'messageId' => $messageId,
+                'userId' => $userId,
+                'error' => $e->getMessage(),
+            ]);
+        }
     }
 
     /**
@@ -179,6 +246,22 @@ class SyncService {
         } else {
             $stats['messages'][] = "{$method}: No action for '{$summary}' (event may not exist in calendar)";
         }
+    }
+
+    /**
+     * Extract the UID from raw ICS data without full parsing.
+     */
+    private function extractUidFromIcs(string $icsData): string {
+        try {
+            $vcal = Reader::read($icsData);
+            $vevent = $vcal->VEVENT ?? null;
+            if ($vevent !== null) {
+                return (string)($vevent->UID ?? '');
+            }
+        } catch (\Throwable $e) {
+            // Fall through
+        }
+        return '';
     }
 
     /**

@@ -11,8 +11,9 @@ use OCP\Migration\IOutput;
 use OCP\Migration\SimpleMigrationStep;
 
 /**
- * Fresh migration that creates tables if they don't exist.
- * Safe to run even if the original migration partially succeeded.
+ * Migration that:
+ * - Creates tables if they don't exist (fresh install)
+ * - Adds sync_interval column to mcs_config if missing (upgrade from v1.0)
  */
 class Version1003Date20250210000000 extends SimpleMigrationStep {
 
@@ -66,6 +67,16 @@ class Version1003Date20250210000000 extends SimpleMigrationStep {
 
             $table->setPrimaryKey(['id']);
             $table->addUniqueIndex(['user_id'], 'mcs_config_user_idx');
+        } else {
+            // Table exists — ensure sync_interval column is present (upgrade path)
+            $table = $schema->getTable('mcs_config');
+            if (!$table->hasColumn('sync_interval')) {
+                $table->addColumn('sync_interval', Types::INTEGER, [
+                    'notnull' => true,
+                    'default' => 600,
+                    'unsigned' => true,
+                ]);
+            }
         }
 
         if (!$schema->hasTable('mcs_log')) {

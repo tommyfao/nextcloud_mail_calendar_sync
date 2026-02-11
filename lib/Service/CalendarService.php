@@ -7,15 +7,16 @@ namespace OCA\MailCalendarSync\Service;
 use OCA\MailCalendarSync\Db\LogMapper;
 use OCP\Calendar\ICreateFromString;
 use OCP\Calendar\IManager as ICalendarManager;
+use OCP\IDBConnection;
 use Psr\Log\LoggerInterface;
 use Sabre\VObject\Component\VCalendar;
-use Sabre\VObject\Component\VEvent;
 use Sabre\VObject\Reader;
 
 class CalendarService {
 
     public function __construct(
         private ICalendarManager $calendarManager,
+        private IDBConnection $db,
         private LogMapper $logMapper,
         private LoggerInterface $logger,
     ) {
@@ -23,8 +24,6 @@ class CalendarService {
 
     /**
      * Get all writable calendars for a user.
-     *
-     * @return array<array{uri: string, name: string, color: string|null}>
      */
     public function getWritableCalendars(string $userId): array {
         $principal = 'principals/users/' . $userId;
@@ -45,63 +44,98 @@ class CalendarService {
     }
 
     /**
-     * Search for an event by its UID across a user's calendars or in a specific calendar.
+     * Find an event by UID via direct database query.
      *
-     * @return array|null Array with 'calendar' (ICreateFromString) and 'calendarData' (string ICS) or null
+     * Returns calendarId (numeric) + objectUri needed for CalDavBackend::updateCalendarObject.
+     *
+     * @return array|null With keys: calendarId, calendarUri, objectUri, calendarData, vcalendar
      */
     public function findEventByUid(string $userId, string $eventUid, ?string $calendarUri = null): ?array {
         $principal = 'principals/users/' . $userId;
 
-        // Use the calendar search API to find the event by UID
-        $query = $this->calendarManager->newQuery($principal);
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('co.calendardata', 'co.uri AS object_uri', 'c.uri AS calendar_uri', 'c.id AS calendar_id')
+            ->from('calendarobjects', 'co')
+            ->innerJoin('co', 'calendars', 'c', $qb->expr()->eq('co.calendarid', 'c.id'))
+            ->where($qb->expr()->eq('co.uid', $qb->createNamedParameter($eventUid)))
+            ->andWhere($qb->expr()->eq('c.principaluri', $qb->createNamedParameter($principal)));
 
         if ($calendarUri !== null) {
-            $query->addSearchCalendar($calendarUri);
+            $qb->andWhere($qb->expr()->eq('c.uri', $qb->createNamedParameter($calendarUri)));
         }
 
-        // Search by UID-based property
-        $query->setSearchPattern($eventUid);
-        $query->addSearchProperty('UID');
-        $query->setLimit(5);
+        $qb->setMaxResults(1);
 
-        $results = $this->calendarManager->searchForPrincipal($query);
+        $result = $qb->executeQuery();
+        $row = $result->fetch();
+        $result->closeCursor();
 
-        foreach ($results as $result) {
-            $calData = $result['calendardata'] ?? null;
-            if ($calData === null) {
-                continue;
-            }
-
-            // Parse and verify UID matches
-            try {
-                $vcalendar = Reader::read($calData);
-                $vevent = $vcalendar->VEVENT ?? null;
-                if ($vevent === null) {
-                    continue;
-                }
-
-                $foundUid = (string)($vevent->UID ?? '');
-                if ($foundUid === $eventUid) {
-                    // Find the matching writable calendar
-                    $calendar = $this->getWritableCalendarByUri($userId, $result['calendar-uri'] ?? '');
-                    if ($calendar !== null) {
-                        return [
-                            'calendar' => $calendar,
-                            'calendarData' => $calData,
-                            'vcalendar' => $vcalendar,
-                            'calendarUri' => $result['calendar-uri'] ?? '',
-                        ];
-                    }
-                }
-            } catch (\Throwable $e) {
-                $this->logger->warning('Failed to parse calendar data while searching for UID', [
-                    'uid' => $eventUid,
-                    'exception' => $e,
-                ]);
-            }
+        if ($row === false) {
+            $this->logger->debug('Event UID not found in database', [
+                'uid' => $eventUid,
+                'user' => $userId,
+            ]);
+            return null;
         }
 
-        return null;
+        $calData = $row['calendardata'] ?? null;
+        if ($calData === null) {
+            return null;
+        }
+
+        try {
+            $vcalendar = Reader::read($calData);
+        } catch (\Throwable $e) {
+            $this->logger->warning('Failed to parse stored calendar data', [
+                'uid' => $eventUid,
+                'exception' => $e,
+            ]);
+            return null;
+        }
+
+        return [
+            'calendarId' => (int)$row['calendar_id'],
+            'calendarUri' => $row['calendar_uri'] ?? '',
+            'objectUri' => $row['object_uri'] ?? '',
+            'calendarData' => $calData,
+            'vcalendar' => $vcalendar,
+        ];
+    }
+
+    /**
+     * Strip METHOD property from a VCalendar before storing in CalDAV.
+     */
+    private function prepareForStorage(VCalendar $vcalendar): string {
+        if (isset($vcalendar->METHOD)) {
+            $vcalendar->remove('METHOD');
+        }
+        return $vcalendar->serialize();
+    }
+
+    /**
+     * Get the CalDavBackend instance for direct calendar operations.
+     *
+     * CalDavBackend supports both createCalendarObject and updateCalendarObject,
+     * whereas ICreateFromString only supports create (which fails on existing objects).
+     */
+    private function getCalDavBackend(): \OCA\DAV\CalDAV\CalDavBackend {
+        return \OC::$server->get(\OCA\DAV\CalDAV\CalDavBackend::class);
+    }
+
+    /**
+     * Update an existing calendar object using CalDavBackend.
+     */
+    private function updateExistingEvent(int $calendarId, string $objectUri, string $icsData): void {
+        $backend = $this->getCalDavBackend();
+        $backend->updateCalendarObject($calendarId, $objectUri, $icsData);
+    }
+
+    /**
+     * Create a new calendar object using ICreateFromString.
+     */
+    private function createNewEvent(ICreateFromString $calendar, string $eventUid, string $icsData): void {
+        $filename = $eventUid . '.ics';
+        $calendar->createFromString($filename, $icsData);
     }
 
     /**
@@ -110,34 +144,22 @@ class CalendarService {
     public function processReply(string $userId, VCalendar $replyVcal, string $fromEmail): bool {
         $replyEvent = $replyVcal->VEVENT ?? null;
         if ($replyEvent === null) {
-            $this->logger->debug('No VEVENT in REPLY');
             return false;
         }
 
         $eventUid = (string)($replyEvent->UID ?? '');
         if ($eventUid === '') {
-            $this->logger->debug('No UID in REPLY VEVENT');
             return false;
         }
 
         $summary = (string)($replyEvent->SUMMARY ?? 'Unknown event');
 
-        // Find the existing event in the user's calendar
         $existing = $this->findEventByUid($userId, $eventUid);
         if ($existing === null) {
             $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'SKIPPED',
-                $summary,
-                null,
-                $fromEmail,
-                'Event not found in any calendar — REPLY ignored',
+                $userId, $eventUid, 'SKIPPED', $summary, null, $fromEmail,
+                "Event not found in any calendar — REPLY ignored",
             );
-            $this->logger->info('Event UID not found in calendar, skipping REPLY', [
-                'uid' => $eventUid,
-                'user' => $userId,
-            ]);
             return false;
         }
 
@@ -145,7 +167,6 @@ class CalendarService {
         $existingVcal = $existing['vcalendar'];
         $existingEvent = $existingVcal->VEVENT;
 
-        // Extract attendee status from the reply
         $updated = false;
         if (isset($replyEvent->ATTENDEE)) {
             foreach ($replyEvent->ATTENDEE as $replyAttendee) {
@@ -156,7 +177,6 @@ class CalendarService {
                     continue;
                 }
 
-                // Find and update the matching attendee in the existing event
                 if (isset($existingEvent->ATTENDEE)) {
                     foreach ($existingEvent->ATTENDEE as $existingAttendee) {
                         $existingEmail = $this->extractEmail((string)$existingAttendee->getValue());
@@ -165,21 +185,10 @@ class CalendarService {
                             $updated = true;
 
                             $this->logMapper->log(
-                                $userId,
-                                $eventUid,
-                                $partstat,
-                                $summary,
-                                $replyEmail,
-                                $fromEmail,
+                                $userId, $eventUid, $partstat, $summary,
+                                $replyEmail, $fromEmail,
                                 "Attendee {$replyEmail} responded {$partstat}",
                             );
-
-                            $this->logger->info('Updated attendee status', [
-                                'uid' => $eventUid,
-                                'attendee' => $replyEmail,
-                                'partstat' => $partstat,
-                                'user' => $userId,
-                            ]);
                         }
                     }
                 }
@@ -188,52 +197,31 @@ class CalendarService {
 
         if (!$updated) {
             $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'SKIPPED',
-                $summary,
-                null,
-                $fromEmail,
+                $userId, $eventUid, 'SKIPPED', $summary, null, $fromEmail,
                 'No matching attendee found in existing event',
             );
             return false;
         }
 
-        // Write the updated event back to the calendar
+        // UPDATE existing object (not create)
         try {
-            /** @var ICreateFromString $calendar */
-            $calendar = $existing['calendar'];
-            $icsFilename = $eventUid . '.ics';
-            $calendar->createFromString($icsFilename, $existingVcal->serialize());
-
-            $this->logger->info('Successfully updated calendar event from REPLY', [
-                'uid' => $eventUid,
-                'user' => $userId,
-            ]);
-
+            $this->updateExistingEvent(
+                $existing['calendarId'],
+                $existing['objectUri'],
+                $this->prepareForStorage($existingVcal),
+            );
             return true;
         } catch (\Throwable $e) {
             $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'ERROR',
-                $summary,
-                null,
-                $fromEmail,
+                $userId, $eventUid, 'ERROR', $summary, null, $fromEmail,
                 'Failed to write updated event: ' . $e->getMessage(),
             );
-            $this->logger->error('Failed to write updated event to calendar', [
-                'uid' => $eventUid,
-                'user' => $userId,
-                'exception' => $e,
-            ]);
             return false;
         }
     }
 
     /**
-     * Process an iMIP REQUEST - add new event or update existing one in the user's calendar.
-     * Only processes if auto_accept is enabled or the event already exists.
+     * Process an iMIP REQUEST - add new event or update existing one.
      */
     public function processRequest(
         string $userId,
@@ -254,104 +242,72 @@ class CalendarService {
 
         $summary = (string)($requestEvent->SUMMARY ?? 'Unknown event');
 
-        // Check if this event already exists
         $existing = $this->findEventByUid($userId, $eventUid, $targetCalendarUri);
 
         if ($existing !== null) {
-            // Event exists — update it with the new data (e.g. time change)
+            // UPDATE existing event
             try {
-                /** @var ICreateFromString $calendar */
-                $calendar = $existing['calendar'];
-                $icsFilename = $eventUid . '.ics';
-                $calendar->createFromString($icsFilename, $requestVcal->serialize());
-
-                $this->logMapper->log(
-                    $userId,
-                    $eventUid,
-                    'UPDATED',
-                    $summary,
-                    null,
-                    $fromEmail,
-                    'Existing event updated from incoming REQUEST',
+                $this->updateExistingEvent(
+                    $existing['calendarId'],
+                    $existing['objectUri'],
+                    $this->prepareForStorage($requestVcal),
                 );
 
+                $this->logMapper->log(
+                    $userId, $eventUid, 'UPDATED', $summary, null, $fromEmail,
+                    'Existing event updated from incoming REQUEST',
+                );
                 return true;
             } catch (\Throwable $e) {
                 $this->logMapper->log(
-                    $userId,
-                    $eventUid,
-                    'ERROR',
-                    $summary,
-                    null,
-                    $fromEmail,
+                    $userId, $eventUid, 'ERROR', $summary, null, $fromEmail,
                     'Failed to update existing event: ' . $e->getMessage(),
                 );
                 return false;
             }
         }
 
-        // Event doesn't exist yet
+        // CREATE new event
         if ($autoAccept && $targetCalendarUri !== null) {
-            // Create the event in the target calendar
             $calendar = $this->getWritableCalendarByUri($userId, $targetCalendarUri);
             if ($calendar === null) {
                 $this->logMapper->log(
-                    $userId,
-                    $eventUid,
-                    'ERROR',
-                    $summary,
-                    null,
-                    $fromEmail,
+                    $userId, $eventUid, 'ERROR', $summary, null, $fromEmail,
                     "Target calendar '{$targetCalendarUri}' not found or not writable",
                 );
                 return false;
             }
 
             try {
-                $icsFilename = $eventUid . '.ics';
-                $calendar->createFromString($icsFilename, $requestVcal->serialize());
-
-                $this->logMapper->log(
-                    $userId,
+                $this->createNewEvent(
+                    $calendar,
                     $eventUid,
-                    'CREATED',
-                    $summary,
-                    null,
-                    $fromEmail,
-                    'New event auto-added to calendar from REQUEST',
+                    $this->prepareForStorage($requestVcal),
                 );
 
+                $this->logMapper->log(
+                    $userId, $eventUid, 'CREATED', $summary, null, $fromEmail,
+                    'New event auto-added to calendar from REQUEST',
+                );
                 return true;
             } catch (\Throwable $e) {
                 $this->logMapper->log(
-                    $userId,
-                    $eventUid,
-                    'ERROR',
-                    $summary,
-                    null,
-                    $fromEmail,
+                    $userId, $eventUid, 'ERROR', $summary, null, $fromEmail,
                     'Failed to create event: ' . $e->getMessage(),
                 );
                 return false;
             }
         }
 
-        // Not auto-accepting and event doesn't exist — skip
         $this->logMapper->log(
-            $userId,
-            $eventUid,
-            'SKIPPED',
-            $summary,
-            null,
-            $fromEmail,
-            'New invitation REQUEST not auto-accepted (enable auto-accept to add new events)',
+            $userId, $eventUid, 'SKIPPED', $summary, null, $fromEmail,
+            'New invitation not auto-accepted (enable auto-accept to add new events)',
         );
-
         return false;
     }
 
     /**
-     * Process an iMIP CANCEL - remove or cancel an existing event.
+     * Process an iMIP CANCEL - mark existing event as cancelled.
      */
     public function processCancel(string $userId, VCalendar $cancelVcal, string $fromEmail): bool {
         $cancelEvent = $cancelVcal->VEVENT ?? null;
@@ -369,57 +325,37 @@ class CalendarService {
         $existing = $this->findEventByUid($userId, $eventUid);
         if ($existing === null) {
             $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'SKIPPED',
-                $summary,
-                null,
-                $fromEmail,
+                $userId, $eventUid, 'SKIPPED', $summary, null, $fromEmail,
                 'CANCEL received but event not found in calendar',
             );
             return false;
         }
 
-        // Mark the existing event as CANCELLED
         /** @var VCalendar $existingVcal */
         $existingVcal = $existing['vcalendar'];
-        $existingEvent = $existingVcal->VEVENT;
-        $existingEvent->STATUS = 'CANCELLED';
+        $existingVcal->VEVENT->STATUS = 'CANCELLED';
 
         try {
-            /** @var ICreateFromString $calendar */
-            $calendar = $existing['calendar'];
-            $icsFilename = $eventUid . '.ics';
-            $calendar->createFromString($icsFilename, $existingVcal->serialize());
-
-            $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'CANCELLED',
-                $summary,
-                null,
-                $fromEmail,
-                'Event marked as CANCELLED per organizer request',
+            $this->updateExistingEvent(
+                $existing['calendarId'],
+                $existing['objectUri'],
+                $this->prepareForStorage($existingVcal),
             );
 
+            $this->logMapper->log(
+                $userId, $eventUid, 'CANCELLED', $summary, null, $fromEmail,
+                'Event marked as CANCELLED per organizer request',
+            );
             return true;
         } catch (\Throwable $e) {
             $this->logMapper->log(
-                $userId,
-                $eventUid,
-                'ERROR',
-                $summary,
-                null,
-                $fromEmail,
+                $userId, $eventUid, 'ERROR', $summary, null, $fromEmail,
                 'Failed to cancel event: ' . $e->getMessage(),
             );
             return false;
         }
     }
 
-    /**
-     * Extract email address from a mailto: URI or plain email.
-     */
     private function extractEmail(string $value): string {
         $value = trim($value);
         if (str_starts_with(strtolower($value), 'mailto:')) {
@@ -428,9 +364,6 @@ class CalendarService {
         return trim($value);
     }
 
-    /**
-     * Get a writable calendar by URI for a user.
-     */
     private function getWritableCalendarByUri(string $userId, string $uri): ?ICreateFromString {
         $principal = 'principals/users/' . $userId;
         $calendars = $this->calendarManager->getCalendarsForPrincipal($principal);

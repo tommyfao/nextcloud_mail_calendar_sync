@@ -47,6 +47,11 @@ class Version1000Date20250209000000 extends SimpleMigrationStep {
                 'default' => 0,
                 'unsigned' => true,
             ]);
+            $table->addColumn('sync_interval', Types::INTEGER, [
+                'notnull' => true,
+                'default' => 600,
+                'unsigned' => true,
+            ]);
             $table->addColumn('created_at', Types::STRING, [
                 'notnull' => true,
                 'length' => 32,

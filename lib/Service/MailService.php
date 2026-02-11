@@ -14,6 +14,7 @@ use Sabre\VObject\Reader;
  * to find and extract iCalendar (ICS) attachments from incoming mail.
  *
  * NOTE: Emails are NEVER deleted or modified. We only read them.
+ * Requires the Nextcloud Mail app to be installed (provides Horde libraries).
  */
 class MailService {
 
@@ -22,6 +23,13 @@ class MailService {
         private ProcessedMessageMapper $processedMapper,
         private LoggerInterface $logger,
     ) {
+    }
+
+    /**
+     * Check whether the Horde IMAP libraries are available (provided by Mail app).
+     */
+    public function isImapAvailable(): bool {
+        return class_exists(\Horde_Imap_Client_Socket::class);
     }
 
     /**
@@ -70,9 +78,6 @@ class MailService {
     /**
      * Find recent messages with iMIP/calendar content in the INBOX.
      *
-     * The Mail app uses `imip_message` (boolean) column on oc_mail_messages
-     * to flag messages containing calendar data.
-     *
      * @return array<array{messageId: string, subject: string, uid: int, mailboxId: int}>
      */
     public function findRecentImipMessages(string $userId, int $mailAccountId, int $lookbackDays = 7): array {
@@ -111,7 +116,7 @@ class MailService {
                 $cutoff->getTimestamp()
             )))
             ->andWhere($qb->expr()->eq('m.imip_message', $qb->createNamedParameter(
-                true, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_BOOL
+                1, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT
             )))
             ->orderBy('m.sent_at', 'DESC')
             ->setMaxResults(100);
@@ -140,22 +145,30 @@ class MailService {
     }
 
     /**
-     * Fetch the ICS data from a message via IMAP using the Horde library.
+     * Fetch ICS data from multiple messages using a SINGLE IMAP connection.
      *
-     * This connects to IMAP using the credentials from the Mail app's database,
-     * fetches the message, and extracts any text/calendar MIME parts.
-     *
+     * This is much more efficient than connecting per-message.
      * NOTE: This is READ-ONLY. Emails are never deleted or modified.
      *
-     * @return array<array{ics: string, method: string, from: string}> Extracted ICS data
+     * @param array $messages Array of message arrays from findRecentImipMessages
+     * @return array<int, array<array{ics: string, method: string, from: string}>> Keyed by message index
      */
-    public function fetchIcsFromMessage(int $mailAccountId, string $userId, int $mailboxId, int $messageUid): array {
+    public function fetchIcsFromMessages(int $mailAccountId, string $userId, array $messages): array {
+        if (empty($messages)) {
+            return [];
+        }
+
+        if (!$this->isImapAvailable()) {
+            throw new \RuntimeException(
+                'Horde IMAP libraries not available. Is the Nextcloud Mail app installed?'
+            );
+        }
+
         $accountDetails = $this->getMailAccountDetails($mailAccountId, $userId);
         if ($accountDetails === null) {
             throw new \RuntimeException("Mail account {$mailAccountId} not found for user {$userId}");
         }
 
-        // Decrypt the stored password
         $password = $this->decryptPassword($accountDetails['inbound_password'] ?? '');
         if (empty($password)) {
             throw new \RuntimeException('Failed to decrypt IMAP password for account ' . $mailAccountId);
@@ -170,92 +183,61 @@ class MailService {
             throw new \RuntimeException('No IMAP host configured for account ' . $mailAccountId);
         }
 
-        $this->logger->debug('Connecting to IMAP', [
-            'host' => $imapHost,
-            'port' => $imapPort,
-            'user' => $imapUser,
-            'ssl' => $imapSsl,
-        ]);
-
-        // Build IMAP connection using Horde (same library Nextcloud Mail uses)
-        $imapParams = [
+        $client = new \Horde_Imap_Client_Socket([
             'username' => $imapUser,
             'password' => $password,
             'hostspec' => $imapHost,
             'port' => $imapPort,
             'secure' => $imapSsl,
-        ];
+        ]);
 
-        $client = new \Horde_Imap_Client_Socket($imapParams);
+        $allResults = [];
 
         try {
-            // Get the mailbox name
-            $mailboxName = $this->getMailboxName($mailboxId);
-            if ($mailboxName === null) {
-                throw new \RuntimeException("Mailbox ID {$mailboxId} not found in database");
+            // Group messages by mailbox for efficient fetching
+            $byMailbox = [];
+            foreach ($messages as $idx => $message) {
+                $mailboxId = $message['mailboxId'];
+                if (!isset($byMailbox[$mailboxId])) {
+                    $byMailbox[$mailboxId] = [];
+                }
+                $byMailbox[$mailboxId][$idx] = $message;
             }
 
-            $mailbox = new \Horde_Imap_Client_Mailbox($mailboxName);
-
-            // Fetch the full message body structure
-            $query = new \Horde_Imap_Client_Fetch_Query();
-            $query->structure();
-            $query->envelope();
-            $query->fullText(['peek' => true]);
-
-            $ids = new \Horde_Imap_Client_Ids([$messageUid]);
-            $fetchResults = $client->fetch($mailbox, $query, ['ids' => $ids]);
-
-            $icsResults = [];
-
-            foreach ($fetchResults as $fetchData) {
-                $envelope = $fetchData->getEnvelope();
-                $fromAddresses = $envelope->from ?? [];
-                $from = '';
-                if (count($fromAddresses) > 0) {
-                    $firstFrom = $fromAddresses[0];
-                    $from = ($firstFrom->bare_address ?? '');
-                }
-
-                // Get the full message text and parse for ICS parts
-                $fullText = $fetchData->getFullMsg();
-                if ($fullText === null) {
+            foreach ($byMailbox as $mailboxId => $mailboxMessages) {
+                $mailboxName = $this->getMailboxName($mailboxId);
+                if ($mailboxName === null) {
+                    $this->logger->warning("Mailbox ID {$mailboxId} not found in database");
                     continue;
                 }
 
-                // Parse MIME structure to find text/calendar parts
-                $mimeMessage = \Horde_Mime_Part::parseMessage($fullText);
-                $icsParts = $this->findCalendarParts($mimeMessage);
+                $mailbox = new \Horde_Imap_Client_Mailbox($mailboxName);
 
-                foreach ($icsParts as $icsPart) {
-                    $icsData = $icsPart->getContents();
-                    if (empty($icsData)) {
+                // Fetch all messages in this mailbox at once
+                $uids = array_map(fn($m) => $m['uid'], $mailboxMessages);
+                $ids = new \Horde_Imap_Client_Ids($uids);
+
+                $query = new \Horde_Imap_Client_Fetch_Query();
+                $query->structure();
+                $query->envelope();
+                $query->fullText(['peek' => true]);
+
+                $fetchResults = $client->fetch($mailbox, $query, ['ids' => $ids]);
+
+                // Map results back to message indices
+                foreach ($mailboxMessages as $idx => $message) {
+                    $uid = $message['uid'];
+                    if (!isset($fetchResults[$uid])) {
                         continue;
                     }
 
-                    // Determine the METHOD from the ICS data
-                    $method = 'REQUEST'; // default
-                    try {
-                        $vcal = Reader::read($icsData);
-                        if (isset($vcal->METHOD)) {
-                            $method = strtoupper((string)$vcal->METHOD);
-                        }
-                    } catch (\Throwable $e) {
-                        $this->logger->warning('Failed to parse ICS to determine method', [
-                            'exception' => $e,
-                        ]);
+                    $fetchData = $fetchResults[$uid];
+                    $icsResults = $this->extractIcsFromFetchData($fetchData);
+                    if (!empty($icsResults)) {
+                        $allResults[$idx] = $icsResults;
                     }
-
-                    $icsResults[] = [
-                        'ics' => $icsData,
-                        'method' => $method,
-                        'from' => $from,
-                    ];
                 }
             }
-
-            return $icsResults;
-
         } finally {
             try {
                 $client->logout();
@@ -263,6 +245,77 @@ class MailService {
                 // ignore logout errors
             }
         }
+
+        return $allResults;
+    }
+
+    /**
+     * Fetch ICS data from a single message via IMAP.
+     * Convenience wrapper around fetchIcsFromMessages for single-message use.
+     *
+     * @return array<array{ics: string, method: string, from: string}>
+     */
+    public function fetchIcsFromMessage(int $mailAccountId, string $userId, int $mailboxId, int $messageUid): array {
+        $messages = [[
+            'uid' => $messageUid,
+            'mailboxId' => $mailboxId,
+            'messageId' => '',
+            'subject' => '',
+        ]];
+
+        $results = $this->fetchIcsFromMessages($mailAccountId, $userId, $messages);
+        return $results[0] ?? [];
+    }
+
+    /**
+     * Extract ICS data from a Horde fetch result.
+     *
+     * @return array<array{ics: string, method: string, from: string}>
+     */
+    private function extractIcsFromFetchData($fetchData): array {
+        $envelope = $fetchData->getEnvelope();
+        $fromAddresses = $envelope->from ?? [];
+        $from = '';
+        if (count($fromAddresses) > 0) {
+            $firstFrom = $fromAddresses[0];
+            $from = ($firstFrom->bare_address ?? '');
+        }
+
+        $fullText = $fetchData->getFullMsg();
+        if ($fullText === null) {
+            return [];
+        }
+
+        $mimeMessage = \Horde_Mime_Part::parseMessage($fullText);
+        $icsParts = $this->findCalendarParts($mimeMessage);
+
+        $results = [];
+        foreach ($icsParts as $icsPart) {
+            $icsData = $icsPart->getContents();
+            if (empty($icsData)) {
+                continue;
+            }
+
+            $method = 'REQUEST';
+            try {
+                $vcal = Reader::read($icsData);
+                if (isset($vcal->METHOD)) {
+                    $method = strtoupper((string)$vcal->METHOD);
+                }
+            } catch (\Throwable $e) {
+                $this->logger->warning('Failed to parse ICS to determine method', [
+                    'exception' => $e,
+                ]);
+            }
+
+            $results[] = [
+                'ics' => $icsData,
+                'method' => $method,
+                'from' => $from,
+            ];
+        }
+
+        return $results;
     }
 
     /**

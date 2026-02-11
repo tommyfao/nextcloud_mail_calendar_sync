@@ -4,8 +4,10 @@
     <id>mail_calendar_sync</id>
     <name>Mail Calendar Sync</name>
     <summary>Automatically apply calendar invitation responses from Mail</summary>
-    <description><![CDATA[Connects your Nextcloud Mail to your Calendar so that iMIP responses (accept, decline, tentative) received via email are automatically applied to matching events.]]></description>
-    <version>1.1.0</version>
+    <description><![CDATA[Connects your Nextcloud Mail to your Calendar so that iMIP responses (accept, decline, tentative) received via email are automatically applied to matching events.
+
+Requires the Nextcloud Mail app to be installed and configured.]]></description>
+    <version>1.2.0</version>
     <licence>agpl</licence>
     <author mail="dev@example.com">Mail Calendar Sync Contributors</author>
     <namespace>MailCalendarSync</namespace>
